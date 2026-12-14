@@ -159,7 +159,8 @@ class DimOverlay {
     }
 
     destroy() {
-        this._actor.destroy();
+        this._actor?.destroy();
+        this._actor = null;
     }
 }
 
@@ -193,6 +194,7 @@ class Output {
     destroy() {
         this._destroyed = true;
         this.overlay?.destroy();
+        this.overlay = null;
     }
 }
 
