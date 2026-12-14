@@ -1,0 +1,27 @@
+#!/bin/bash
+# Fake ddcutil for ddc-unit.js. Driven by files in $FAKE_DDC_DIR:
+# detect.txt (printed by detect), detect-fail (detect exits 1),
+# value-<bus>, fail-<bus> (setvcp fails), delay-<bus> (seconds to sleep).
+D=${FAKE_DDC_DIR:?}
+bus=; words=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --bus) bus=$2; shift 2 ;;
+        --maxtries) shift 2 ;;
+        --*) shift ;;
+        *) words+=("$1"); shift ;;
+    esac
+done
+[ -n "$bus" ] && [ -e "$D/delay-$bus" ] && sleep "$(cat "$D/delay-$bus")"
+case ${words[0]} in
+    detect)
+        cat "$D/detect.txt"
+        [ ! -e "$D/detect-fail" ] ;;
+    getvcp)
+        echo "VCP 10 C $(cat "$D/value-$bus" 2>/dev/null || echo 50) 100" ;;
+    setvcp)
+        sleep 0.1
+        [ -e "$D/fail-$bus" ] && { echo "DDC communication failed"; exit 1; }
+        echo "${words[2]}" >"$D/value-$bus"
+        echo "$bus ${words[2]}" >>"$D/writes.log" ;;
+esac

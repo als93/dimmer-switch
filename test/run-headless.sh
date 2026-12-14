@@ -7,8 +7,14 @@ set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=${1:?usage: run-headless.sh WORKDIR}
 
+# only ever delete a directory this script made
+if [ -e "$T" ] && [ ! -e "$T/.dimmer-switch-test" ] && [ -n "$(ls -A "$T")" ]; then
+    echo "refusing to use $T: not empty and not made by run-headless.sh" >&2
+    exit 2
+fi
 rm -rf "$T"
 mkdir -p "$T"/{config,data/gnome-shell/extensions,cache,state,out,fake,bin}
+touch "$T/.dimmer-switch-test"
 # short path: Wayland socket paths are limited to 108 bytes
 RUNTIME=$(mktemp -d /tmp/dimmer-rt.XXXXXX)
 trap 'rm -rf "$RUNTIME"' EXIT
@@ -46,10 +52,13 @@ for r in results:
     print(("PASS " if r["pass"] else "FAIL ") + r["name"] + detail)
 failed = sum(not r["pass"] for r in results)
 print(f"\n{len(results) - failed}/{len(results)} passed")
-' "$T/out/report.json"
+sys.exit(1 if failed or not results else 0)
+' "$T/out/report.json" && status=0 || status=1
 else
     echo "no report; shell log tail:"
     tail -40 "$T/out/shell.log"
+    status=1
 fi
 echo "--- shell log: errors and extension messages"
 grep -E 'JS ERROR|JS WARNING|Dimmer Switch|dimmer-switch|Error|error' "$T/out/shell.log" | grep -v 'drm_connector' | head -40 || true
+exit $status

@@ -31,7 +31,7 @@ DDC/CI, or by a software overlay when DDC/CI isn't available.
 ## Requirements
 
 - GNOME Shell 51
-- For hardware control: `ddcutil` installed and access to `/dev/i2c-*`
+- For hardware control: `ddcutil` 2.1 or later installed and access to `/dev/i2c-*`
   (the `i2c-dev` module loaded, and a udev rule giving your user access;
   most distributions' ddcutil packages set this up). Without ddcutil, every
   external monitor uses software dimming.
@@ -75,9 +75,17 @@ journalctl --user -b --no-pager -o cat -g 'Dimmer Switch'
 
 - GNOME Shell 51 only. It hooks into parts of GNOME Shell that aren't a public
   extension API, so new GNOME versions may need an update.
-- Software dimming doesn't dim the mouse pointer and shows up in screenshots.
+- Software dimming doesn't dim the mouse pointer and shows up in screenshots
+  and screen sharing.
+- A mirrored monitor is only software-dimmed when every monitor mirroring it
+  is too, since one overlay covers them all.
 - While a monitor is software-dimmed, fullscreen windows on it are composited
   rather than shown directly, which costs a little performance in games.
+
+## Packaging
+
+`./pack.sh` builds `dist/dimmer-switch@als93.github.io.shell-extension.zip`, the
+file to upload to extensions.gnome.org.
 
 ## Tests
 
@@ -86,6 +94,8 @@ journalctl --user -b --no-pager -o cat -g 'Dimmer Switch'
   control, software dimming, the Quick Settings menu, switching to DDC/CI when a
   monitor starts answering, and enable/disable. It doesn't touch your session,
   settings or monitors.
+- `test/run-unit.sh` unit-tests the ddcutil code (detect parsing, matching
+  monitors to I2C buses, write coalescing) with plain gjs and a fake ddcutil.
 - `gjs -m test/ddc-test.js` checks the ddcutil code against your real monitors
   (read-only).
 

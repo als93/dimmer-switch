@@ -23,6 +23,18 @@ for old in display-brightness-ddcutil@themightydeity.github.com soft-brightness-
     fi
 done
 
+# disabled-extensions wins over enabled-extensions, and holds the UUID if it
+# was ever switched off in the Extensions app
+disabled=$(gsettings get org.gnome.shell disabled-extensions)
+case $disabled in
+    *"'$UUID'"*)
+        disabled=${disabled//"'$UUID', "/}
+        disabled=${disabled//", '$UUID'"/}
+        disabled=${disabled//"'$UUID'"/}
+        gsettings set org.gnome.shell disabled-extensions "${disabled#@as }"
+        ;;
+esac
+
 # `gnome-extensions enable` only knows extensions the running shell has
 # loaded, so add it to the enabled list directly; it starts at next login.
 enabled=$(gsettings get org.gnome.shell enabled-extensions)

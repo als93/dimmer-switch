@@ -23,11 +23,23 @@ import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {Ddcutil, DdcDisplay, detectDisplays, isCancelled} from './ddc.js';
+import {Ddcutil, DdcDisplay, detectDisplays, isCancelled, matchDisplays} from './ddc.js';
 
 const SOFTWARE_MAX_DIM = 0.85; // overlay opacity at 0 % brightness
 const HOTPLUG_SETTLE_MS = 2000; // DDC/CI is often not ready right after a hotplug
 const REFRESH_INTERVAL_US = 10 * GLib.USEC_PER_SEC;
+// rescans for a monitor that had DDC/CI and doesn't answer yet, before
+// giving up and dimming it in software
+const DDC_RETRY_MS = [3000, 6000, 12000, 24000];
+
+// What the extension knew when it was last disabled, as plain data. GNOME
+// disables and re-enables every extension enabled after one that is switched
+// off; this lets a re-enable restore the monitors at once, instead of leaving
+// software-dimmed ones at full brightness for a whole `ddcutil detect`.
+const lastSeen = {
+    outputs: new Map(), // connector → {key, bus, kind, value, max}
+    ddcCapable: new Set(), // keys of monitors that have answered DDC/CI
+};
 
 function logError(error, message) {
     if (!isCancelled(error))
@@ -38,6 +50,22 @@ function logError(error, message) {
 function edidId(monitor) {
     return [monitor.get_vendor(), monitor.get_product(), monitor.get_serial()]
         .map(s => s ?? '').join(':');
+}
+
+// Recognises a monitor again after it was unplugged or went to sleep
+function monitorKey(monitor) {
+    return `${monitor.get_connector()} ${edidId(monitor)}`;
+}
+
+// BrightnessManager's own monitors-changed handler, which rebuilds its scales
+// from Meta.Monitor.get_backlight(). It's private, and renamed after GNOME 51.
+function rebuildBrightnessManager() {
+    const manager = Main.brightnessManager;
+    const rebuild = manager._monitorsChanged ?? manager._onMonitorsChanged;
+    if (rebuild)
+        rebuild.call(manager);
+    else
+        console.warn('Dimmer Switch: no BrightnessManager monitors-changed handler to call');
 }
 
 // Stands in for a Meta.Backlight. BrightnessManager reads brightness,
@@ -98,6 +126,8 @@ class DimOverlay {
             style: 'background-color: black;',
             visible: false,
         });
+        this._opacity = 0;
+        this._placed = false;
         group.add_child(this._actor);
     }
 
@@ -105,14 +135,27 @@ class DimOverlay {
         return this._actor.visible;
     }
 
-    setGeometry({x, y, width, height}) {
-        this._actor.set_position(x, y);
-        this._actor.set_size(width, height);
+    // null when the overlay must not be drawn: its monitor is gone, or
+    // another overlay already covers it
+    setGeometry(geometry) {
+        this._placed = !!geometry;
+        if (geometry) {
+            this._actor.set_position(geometry.x, geometry.y);
+            this._actor.set_size(geometry.width, geometry.height);
+        }
+        this._sync();
     }
 
     setBrightness(fraction) {
-        const opacity = Math.round((1 - fraction) * SOFTWARE_MAX_DIM * 255);
-        this._actor.set({opacity, visible: opacity > 0});
+        this._opacity = Math.round((1 - fraction) * SOFTWARE_MAX_DIM * 255);
+        this._sync();
+    }
+
+    _sync() {
+        this._actor.set({
+            opacity: this._opacity,
+            visible: this._placed && this._opacity > 0,
+        });
     }
 
     destroy() {
@@ -122,18 +165,25 @@ class DimOverlay {
 
 // An external monitor, and the backlight BrightnessManager gets for it
 class Output {
-    constructor({connector, bus, ddc = null, value = 100, max = 100, overlayGroup, onDimmed}) {
+    constructor({connector, key, bus, ddc = null, pending = false, value = 100, max = 100,
+        overlayGroup, onDimmed}) {
         this.connector = connector;
+        this.key = key; // connector and EDID, to recognise the monitor again
         this.bus = bus; // I2C bus, or null when ddcutil doesn't know the monitor
         this.ddc = ddc;
-        this.overlay = ddc ? null : new DimOverlay(overlayGroup);
+        // Known to have DDC/CI but not answering yet: brightness changes are
+        // only kept until it does, as an overlay would dim it on top of its
+        // own backlight
+        this.pending = pending;
+        this.overlay = ddc || pending ? null : new DimOverlay(overlayGroup);
+        this._destroyed = false;
         this.backlight = new ExternalBacklight(value, max, v => {
             if (this._destroyed)
                 return;
 
             if (this.ddc) {
                 this.ddc.write(v);
-            } else {
+            } else if (this.overlay) {
                 this.overlay.setBrightness(v / max);
                 onDimmed();
             }
@@ -154,6 +204,9 @@ export default class MonitorBrightnessExtension extends Extension {
         this._rescanPending = false;
         this._lastRefresh = 0;
         this._unredirectDisabled = false;
+        this._detectFailed = false;
+        this._ddcCapable = lastSeen.ddcCapable;
+        this._ddcAttempts = new Map(); // key → rescans waiting for DDC/CI
 
         this._overlayGroup = new St.Widget({name: 'dimmer-switch-overlays'});
         Shell.util_set_hidden_from_pick(this._overlayGroup, true);
@@ -172,8 +225,11 @@ export default class MonitorBrightnessExtension extends Extension {
                     outputs.get(this.get_connector())?.backlight ?? null;
             });
 
-        global.backend.get_monitor_manager().connectObject('monitors-changed',
-            () => this._queueScan(HOTPLUG_SETTLE_MS), this);
+        global.backend.get_monitor_manager().connectObject('monitors-changed', () => {
+            // right away, so no overlay is left over where a monitor was
+            this._dropVanished();
+            this._queueScan(HOTPLUG_SETTLE_MS);
+        }, this);
         Main.layoutManager.connectObject('monitors-changed',
             () => this._updateOverlayGeometry(), this);
         Main.panel.statusArea.quickSettings.menu.connectObject('open-state-changed',
@@ -182,9 +238,14 @@ export default class MonitorBrightnessExtension extends Extension {
                     this._refresh().catch(e => logError(e, 'Refreshing monitors failed'));
             }, this);
 
+        this._restore();
         this._queueScan(0);
     }
 
+    // The session mode includes unlock-dialog so that the screen lock doesn't
+    // disable the extension: software-dimmed monitors would jump to full
+    // brightness while locked, and DDC/CI ones would lose their sliders and
+    // brightness keys until unlocked.
     disable() {
         if (this._scanId) {
             GLib.source_remove(this._scanId);
@@ -202,8 +263,18 @@ export default class MonitorBrightnessExtension extends Extension {
         // backlights go away
         this._injections.clear();
         this._injections = null;
-        Main.brightnessManager._monitorsChanged();
+        rebuildBrightnessManager();
 
+        lastSeen.outputs.clear();
+        for (const output of this._outputs.values()) {
+            lastSeen.outputs.set(output.connector, {
+                key: output.key,
+                bus: output.bus,
+                kind: output.ddc ? 'ddc' : output.pending ? 'pending' : 'software',
+                value: output.backlight.brightness,
+                max: output.backlight.brightnessMax,
+            });
+        }
         this._outputs.forEach(output => output.destroy());
         this._outputs = null;
 
@@ -244,46 +315,74 @@ export default class MonitorBrightnessExtension extends Extension {
 
     async _scanOnce() {
         const ddcutil = this._ddcutil;
-        let displays = [];
+        let displays = null;
         try {
             displays = await detectDisplays(ddcutil);
         } catch (e) {
-            logError(e, 'ddcutil detect failed, falling back to software dimming');
+            logError(e, 'ddcutil detect failed');
         }
         if (ddcutil !== this._ddcutil)
             return;
+        this._detectFailed = displays === null;
 
         const monitors = this._externalMonitors();
-        let changed = false;
+        let changed = this._dropVanished();
 
-        for (const [connector, output] of this._outputs) {
-            if (!monitors.some(m => m.get_connector() === connector)) {
-                output.destroy();
-                this._outputs.delete(connector);
-                changed = true;
-            }
-        }
+        const matches = matchDisplays(
+            monitors.map(m => ({connector: m.get_connector(), edid: edidId(m)})),
+            displays ?? []);
+        let retryMs = Infinity;
 
         for (const monitor of monitors) {
             const connector = monitor.get_connector();
-            const display = displays.find(d => d.connector === connector) ??
-                displays.find(d => d.edid !== null && d.edid === edidId(monitor));
+            const key = monitorKey(monitor);
+            const display = matches.get(connector);
             const bus = display?.bus ?? null;
             const current = this._outputs.get(connector);
 
-            // Keep what's there unless the bus changed or DDC/CI started
-            // working: a monitor that is just waking up can fail DDC/CI once,
+            // A failed detect says nothing about the monitors: keep them
+            // as they are rather than dropping DDC/CI ones to software
+            // dimming, which would dim them on top of their backlight.
+            if (!displays && current && !current.pending)
+                continue;
+
+            // Keep what's there unless the bus changed, DDC/CI started
+            // working, or it stopped working for good (writes fail and detect
+            // agrees): a monitor that is just waking up can fail DDC/CI once,
             // and that shouldn't flip it to software dimming.
-            if (current && current.bus === bus && (current.ddc || !display?.valid))
+            const keep = current?.ddc
+                ? !current.ddc.failing || display?.valid
+                : !display?.valid;
+            if (current && !current.pending && current.bus === bus && keep)
                 continue;
 
             // eslint-disable-next-line no-await-in-loop
-            const output = await this._createOutput(ddcutil, connector, bus,
+            let output = await this._ddcOutput(ddcutil, connector, key, bus,
                 display?.valid ?? false);
             if (ddcutil !== this._ddcutil) {
-                output.destroy();
+                output?.destroy();
                 return;
             }
+
+            const attempts = this._ddcAttempts.get(key) ?? 0;
+            if (output) {
+                this._ddcCapable.add(key);
+                this._ddcAttempts.delete(key);
+            } else if (this._ddcCapable.has(key) && attempts < DDC_RETRY_MS.length) {
+                // Had DDC/CI before (it went away while asleep, say): wait
+                // for it to answer again instead of dimming in software
+                this._ddcAttempts.set(key, attempts + 1);
+                retryMs = Math.min(retryMs, DDC_RETRY_MS[attempts]);
+                if (current?.pending)
+                    continue;
+                output = this._newOutput({connector, key, bus, pending: true});
+            } else {
+                this._ddcAttempts.delete(key);
+                if (current && !current.ddc && !current.pending && current.bus === bus)
+                    continue;
+                output = this._newOutput({connector, key, bus});
+            }
+
             this._outputs.get(connector)?.destroy();
             this._outputs.set(connector, output);
             changed = true;
@@ -291,28 +390,42 @@ export default class MonitorBrightnessExtension extends Extension {
 
         if (changed)
             this._publish();
+        if (retryMs !== Infinity)
+            this._queueScan(retryMs);
     }
 
-    async _createOutput(ddcutil, connector, bus, hasDdc) {
-        if (hasDdc) {
-            const ddc = new DdcDisplay(ddcutil, bus);
-            const state = await ddc.read().catch(e => {
-                logError(e, `Reading brightness on i2c-${bus} failed`);
-                return null;
-            });
-            if (state) {
-                return this._newOutput({connector, bus, ddc,
-                    value: state.value, max: state.max});
-            }
-        }
-        return this._newOutput({connector, bus});
+    // An output driven over DDC/CI, or null if the monitor doesn't answer
+    async _ddcOutput(ddcutil, connector, key, bus, hasDdc) {
+        if (!hasDdc)
+            return null;
+
+        const ddc = new DdcDisplay(ddcutil, bus);
+        const state = await ddc.read().catch(e => {
+            logError(e, `Reading brightness on i2c-${bus} failed`);
+            return null;
+        });
+        if (!state || state.max <= 0 || ddcutil !== this._ddcutil)
+            return null;
+        return this._newOutput({connector, key, bus, ddc,
+            value: state.value, max: state.max});
     }
 
     _newOutput(params) {
-        const {connector, bus, ddc} = params;
-        console.log(`Dimmer Switch: ${connector}: ${ddc
-            ? `DDC/CI on i2c-${bus}`
-            : `software dimming (${bus === null ? 'not found by ddcutil' : `no DDC/CI on i2c-${bus}`})`}`);
+        const {connector, bus, ddc, pending} = params;
+        let method;
+        if (ddc)
+            method = `DDC/CI on i2c-${bus}`;
+        else if (pending)
+            method = 'waiting for DDC/CI to answer again';
+        else if (bus === null)
+            method = 'software dimming (not found by ddcutil)';
+        else
+            method = `software dimming (no DDC/CI on i2c-${bus})`;
+        console.log(`Dimmer Switch: ${connector}: ${method}`);
+
+        // writes that keep failing: check whether DDC/CI is still there
+        if (ddc)
+            ddc.onFailed = () => this._queueScan(0);
 
         return new Output({
             ...params,
@@ -331,6 +444,11 @@ export default class MonitorBrightnessExtension extends Extension {
         const ddcutil = this._ddcutil;
         let changed = false;
 
+        // the last detect failed, so monitors without a bus may just be
+        // unknown rather than missing from ddcutil
+        if (this._detectFailed && [...this._outputs.values()].some(o => o.bus === null))
+            this._queueScan(0);
+
         for (const output of [...this._outputs.values()]) {
             if (output.ddc) {
                 // pick up changes made with the monitor's own buttons
@@ -347,10 +465,12 @@ export default class MonitorBrightnessExtension extends Extension {
                 const state = await ddc.read({probe: true}).catch(() => null);
                 if (ddcutil !== this._ddcutil)
                     return;
-                if (state && this._outputs.get(output.connector) === output) {
+                if (state && state.max > 0 && this._outputs.get(output.connector) === output) {
                     output.destroy();
+                    this._ddcCapable.add(output.key);
+                    this._ddcAttempts.delete(output.key);
                     this._outputs.set(output.connector, this._newOutput({
-                        connector: output.connector, bus: output.bus, ddc,
+                        connector: output.connector, key: output.key, bus: output.bus, ddc,
                         value: state.value, max: state.max,
                     }));
                     changed = true;
@@ -369,24 +489,74 @@ export default class MonitorBrightnessExtension extends Extension {
             .filter(m => m.is_active() && !this._hasMutterBacklight(m));
     }
 
+    // Drops the outputs of monitors that are gone; true if there were any
+    _dropVanished() {
+        const connectors = new Set(this._externalMonitors().map(m => m.get_connector()));
+        let changed = false;
+        for (const [connector, output] of this._outputs) {
+            if (!connectors.has(connector)) {
+                output.destroy();
+                this._outputs.delete(connector);
+                // it gets its retries again when it comes back
+                this._ddcAttempts.delete(output.key);
+                changed = true;
+            }
+        }
+        if (changed)
+            this._syncUnredirect();
+        return changed;
+    }
+
+    // Brings back what the last disable() saw, for monitors still there
+    _restore() {
+        for (const monitor of this._externalMonitors()) {
+            const connector = monitor.get_connector();
+            const seen = lastSeen.outputs.get(connector);
+            if (seen?.key !== monitorKey(monitor))
+                continue;
+
+            const ddc = seen.kind === 'ddc' ? new DdcDisplay(this._ddcutil, seen.bus) : null;
+            this._outputs.set(connector, this._newOutput({
+                connector, key: seen.key, bus: seen.bus, ddc,
+                pending: seen.kind === 'pending',
+                // software ones start undimmed, so restoring the saved
+                // brightness applies the overlay again
+                ...ddc ? {value: seen.value, max: seen.max} : {},
+            }));
+        }
+        lastSeen.outputs.clear();
+        if (this._outputs.size > 0)
+            this._publish();
+    }
+
     // Hands the outputs to BrightnessManager, which rebuilds its scales
     // (restoring each monitor's saved brightness) and the Quick Settings menu
     _publish() {
         this._updateOverlayGeometry();
-        Main.brightnessManager._monitorsChanged();
+        rebuildBrightnessManager();
         this._syncUnredirect();
     }
 
     _updateOverlayGeometry() {
         const logicalMonitors = global.backend.get_monitor_manager().get_logical_monitors();
         for (const output of this._outputs.values()) {
+            if (!output.overlay)
+                continue;
+
             const logicalMonitor = logicalMonitors.find(lm =>
                 lm.get_monitors().some(m => m.get_connector() === output.connector));
             const geometry = logicalMonitor &&
                 Main.layoutManager.monitors[logicalMonitor.get_number()];
-            if (geometry)
-                output.overlay?.setGeometry(geometry);
+            // Mirrored monitors share a logical monitor, and an overlay on it
+            // covers all of them: draw one only if all are software-dimmed
+            // (BrightnessManager gives them the same brightness), and once.
+            const mirrored = logicalMonitor?.get_monitors().filter(m => m.is_active()) ?? [];
+            const allSoftware = mirrored.every(m =>
+                this._outputs.get(m.get_connector())?.overlay);
+            const drawn = allSoftware && mirrored[0]?.get_connector() === output.connector;
+            output.overlay.setGeometry(drawn ? geometry : null);
         }
+        this._syncUnredirect();
     }
 
     _raiseOverlays() {
