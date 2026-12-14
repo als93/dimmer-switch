@@ -1,0 +1,51 @@
+#!/bin/bash
+# Fake ddcutil for the headless test, printing what ddcutil 3.0 prints.
+# Bus 90 is a DDC/CI monitor on connector Meta-0. Bus 91 (Meta-1) only
+# answers DDC/CI once $FAKE_DDC_DIR/enable-91 exists. Brightness values are
+# kept in $FAKE_DDC_DIR/value-<bus>, writes are logged to writes.log.
+D=${FAKE_DDC_DIR:?}
+echo "$*" >>"$D/calls.log"
+sleep 0.15
+
+bus=
+words=()
+while [ $# -gt 0 ]; do
+    case $1 in
+        --bus) bus=$2; shift 2 ;;
+        --maxtries) shift 2 ;;
+        --*) shift ;;
+        *) words+=("$1"); shift ;;
+    esac
+done
+
+answers() { [ "$1" = 90 ] || { [ "$1" = 91 ] && [ -e "$D/enable-91" ]; }; }
+
+block() { # header bus connector monitor
+    printf '%s\n   I2C bus:          /dev/i2c-%s\n   DRM connector:    card0-%s\n   drm_connector_id: 4%s\n   Monitor:          %s\n\n' "$1" "$2" "$3" "$2" "$4"
+}
+
+case ${words[0]} in
+    detect)
+        block "Invalid display" 14 eDP-1 "SDC::"
+        block "Display 1" 90 Meta-0 "FAK:Fake DDC:0001"
+        if answers 91; then
+            block "Display 2" 91 Meta-1 "FAK:Fake Dim:0002"
+        else
+            block "Invalid display" 91 Meta-1 "FAK:Fake Dim:0002"
+        fi
+        ;;
+    getvcp)
+        if answers "$bus"; then
+            echo "VCP 10 C $(cat "$D/value-$bus" 2>/dev/null || echo 70) 100"
+        else
+            echo "Error detecting VCP version using VCP feature xDF: Error_Info[ENXIO in ddc_write_read_with_retry, causes: ENXIO]"
+            echo "VCP 10 ERR"
+            exit 1
+        fi
+        ;;
+    setvcp)
+        answers "$bus" || { echo "DDC communication failed for monitor on bus /dev/i2c-$bus"; exit 1; }
+        echo "${words[2]}" >"$D/value-$bus"
+        echo "$bus ${words[2]}" >>"$D/writes.log"
+        ;;
+esac

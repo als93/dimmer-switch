@@ -1,0 +1,13 @@
+{
+    "uuid": "dimmer-switch@als93.github.io",
+    "name": "Dimmer Switch",
+    "description": "Per-monitor brightness in Quick Settings: one slider for all monitors, and one per monitor in its menu. External monitors are controlled over DDC/CI (ddcutil), or dimmed in software when they don't support it.",
+    "shell-version": [
+        "51"
+    ],
+    "session-modes": [
+        "user",
+        "unlock-dialog"
+    ],
+    "url": "https://github.com/als93/dimmer-switch"
+}

@@ -1,0 +1,6 @@
+{
+    "uuid": "dimmer-switch-harness@test",
+    "name": "Dimmer Switch test harness",
+    "description": "Drives Dimmer Switch in a headless test shell. Never install this.",
+    "shell-version": ["51"]
+}
