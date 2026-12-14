@@ -1,7 +1,7 @@
 {
     "uuid": "dimmer-switch@als93.github.io",
     "name": "Dimmer Switch",
-    "description": "Per-monitor brightness in Quick Settings: one slider for all monitors, and one per monitor in its menu. External monitors are controlled over DDC/CI (ddcutil), or dimmed in software when they don't support it.",
+    "description": "Per-monitor brightness in Quick Settings, like Monitorian on Windows.\n\nThe Brightness slider moves every monitor together, and its menu has one slider per monitor. External monitors also get the brightness keys, idle dimming and remembered brightness.\n\nMonitors that support DDC/CI are controlled through ddcutil, so their real backlight changes. Monitors that don't are dimmed with a dark overlay instead.\n\nFor hardware control, install ddcutil 2.1 or later and give your user access to /dev/i2c-* (most distributions' ddcutil packages set this up). Without it, every external monitor uses software dimming.",
     "shell-version": [
         "51"
     ],
